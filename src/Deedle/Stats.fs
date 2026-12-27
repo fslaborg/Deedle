@@ -41,7 +41,7 @@ module StatsInternal =
 
   /// Helper for moving window calculations (adopted from `Seq.windowed` in F# code base)
   /// When calling `finit`, we do not copy the array - this is fine, because the function
-  /// is internal (and the only use in `applyMovingSumsTransform` is correct)
+  /// is internal, so `finit` must not keep a reference to the array
   ///
   /// # Parameters
   ///   - `winSize` - The size of the window to create
@@ -132,6 +132,58 @@ module StatsInternal =
     | OptionalValue.Missing,   OptionalValue.Present y -> { updateSumsDense moment state 0.0 y with nobs = state.nobs - 1.0 }
     | OptionalValue.Missing,   OptionalValue.Missing   -> state
 
+  /// O(n) moving window aggregation that never removes values from an accumulator.
+  /// The input is split into blocks of `winSize` elements; every window is a suffix of
+  /// the previous block merged with a prefix of the current one. Each result therefore
+  /// depends only on the values inside the window, which avoids the catastrophic
+  /// cancellation caused by subtracting outgoing values from running totals.
+  /// Yields nan for the first `winSize-1` elements.
+  let private movingMergeFn winSize (empty: 'S) (add: 'S -> 'T -> 'S) (merge: 'S -> 'S -> 'S) (ftransf: 'S -> float) (source: seq<'T>) =
+    [|
+      let block : 'T[] = Array.zeroCreate winSize
+      // suffix.[i] aggregates elements i .. winSize-1 of the previous block
+      let suffix : 'S[] = Array.create winSize empty
+      let mutable prefix = empty
+      let mutable pos = 0
+      let mutable isFirstBlock = true
+      for curr in source do
+        block.[pos] <- curr
+        prefix <- add prefix curr
+        if pos = winSize - 1 then
+          yield ftransf prefix
+          let mutable acc = empty
+          for i = winSize - 1 downto 1 do
+            acc <- add acc block.[i]
+            suffix.[i] <- acc
+          prefix <- empty
+          pos <- 0
+          isFirstBlock <- false
+        else
+          if isFirstBlock then yield nan
+          else yield ftransf (merge suffix.[pos + 1] prefix)
+          pos <- pos + 1
+    |]
+
+  /// Struct version of `Sums`, to avoid allocations while aggregating windows
+  [<Struct>]
+  type private SumsAcc = { n: float; s1: float; s2: float; s3: float; s4: float }
+
+  /// Moving window calculation of `Sums`, used by `applyMovingSumsTransform`
+  let movingSumsFn moment winSize (proj: Sums -> float) (source: seq<float opt>) =
+    let empty = { n = 0.0; s1 = 0.0; s2 = 0.0; s3 = 0.0; s4 = 0.0 }
+    let add acc v =
+      match v with
+      | OptionalValue.Present x ->
+          { n = acc.n + 1.0
+            s1 = if moment < 1 then 0.0 else acc.s1 + x
+            s2 = if moment < 2 then 0.0 else acc.s2 + x * x
+            s3 = if moment < 3 then 0.0 else acc.s3 + x * x * x
+            s4 = if moment < 4 then 0.0 else acc.s4 + x * x * x * x }
+      | OptionalValue.Missing -> acc
+    let merge a b = { n = a.n + b.n; s1 = a.s1 + b.s1; s2 = a.s2 + b.s2; s3 = a.s3 + b.s3; s4 = a.s4 + b.s4 }
+    let result a = proj { nobs = a.n; sum = a.s1; sump2 = a.s2; sump3 = a.s3; sump4 = a.s4 }
+    movingMergeFn winSize empty add merge result source
+
   /// Apply moving window transformation based on `Sums` calculation. The `proj` function
   /// calculates the statistics from `Sums` value and the `moment` specifies which of the
   /// `Sums` properties are calculated during the processing.
@@ -139,9 +191,8 @@ module StatsInternal =
   /// is not convertible to floating point number.
   let inline applyMovingSumsTransform moment winSize (proj: Sums -> float) (series:Series<'K,'V>) =
     if winSize <= 0 then invalidArg "windowSize" "Window must be positive"
-    let calcSparse = movingWindowFn winSize (initSumsSparse moment) (updateSumsSparse moment) proj
     // Use applySeriesProjLazy to stream values without materialising an intermediate Series<'K,float>.
-    applySeriesProjLazy calcSparse series
+    applySeriesProjLazy (movingSumsFn moment winSize proj) series
 
   /// Calculate variance from `Sums`; requires `moment=2`
   let varianceSums s =
@@ -282,6 +333,73 @@ module StatsInternal =
     match curr with
     | OptionalValue.Present x -> updateMoments state x
     | OptionalValue.Missing   -> state
+
+  /// Moments of the values shifted by `Origin` (the first value added). Shifting keeps
+  /// precision when the data has a large offset compared to its spread.
+  [<Struct>]
+  type private ShiftedMoments = { Origin : float; Shifted : Moments }
+
+  let private emptyMoments = { nobs = 0.0; sum = 0.0; M1 = 0.0; M2 = 0.0; M3 = 0.0; M4 = 0.0 }
+
+  let private addShifted state v =
+    match v with
+    | OptionalValue.Present x ->
+        let origin = if state.Shifted.nobs = 0.0 then x else state.Origin
+        { Origin = origin; Shifted = updateMoments state.Shifted (x - origin) }
+    | OptionalValue.Missing -> state
+
+  /// Combines the moments of two disjoint sets of observations (Pebay, 2008)
+  let private mergeShifted a b =
+    let ma, mb = a.Shifted, b.Shifted
+    if mb.nobs = 0.0 then a
+    elif ma.nobs = 0.0 then b
+    else
+      let na, nb = ma.nobs, mb.nobs
+      let n = na + nb
+      let offset = b.Origin - a.Origin
+      let delta = offset + (mb.M1 - ma.M1)
+      let dn = delta / n
+      let term = delta * dn * na * nb
+      let m2 = ma.M2 + mb.M2 + term
+      let m3 = ma.M3 + mb.M3 + term * dn * (na - nb) + 3.0 * dn * (na * mb.M2 - nb * ma.M2)
+      let m4 =
+        ma.M4 + mb.M4 + term * dn * dn * (na * na - na * nb + nb * nb)
+        + 6.0 * dn * dn * (na * na * mb.M2 + nb * nb * ma.M2)
+        + 4.0 * dn * (na * mb.M3 - nb * ma.M3)
+      { Origin = a.Origin
+        Shifted = { nobs = n; sum = ma.sum + mb.sum + nb * offset; M1 = ma.M1 + dn * nb; M2 = m2; M3 = m3; M4 = m4 } }
+
+  /// Moving window calculation of `Moments`, used by `applyMovingMomentsTransform`.
+  /// The `M1` and `sum` fields passed to `proj` are relative to an arbitrary origin,
+  /// so `proj` must only use `nobs`, `M2`, `M3` and `M4`.
+  let movingCentralMomentsFn winSize (proj: Moments -> float) (source: seq<float opt>) =
+    let empty = { Origin = 0.0; Shifted = emptyMoments }
+    movingMergeFn winSize empty addShifted mergeShifted (fun s -> proj s.Shifted) source
+
+  /// Apply moving window transformation based on central moments (see `movingCentralMomentsFn`).
+  /// Throws a `FormatException` or an `InvalidCastException` if the value type of the series
+  /// is not convertible to floating point number.
+  let inline applyMovingMomentsTransform winSize (proj: Moments -> float) (series:Series<'K,'V>) =
+    if winSize <= 0 then invalidArg "windowSize" "Window must be positive"
+    applySeriesProjLazy (movingCentralMomentsFn winSize proj) series
+
+  /// Calculate variance from `Moments`
+  let varianceMoments (m: Moments) =
+    if m.nobs < 2.0 then nan else m.M2 / (m.nobs - 1.0)
+
+  /// Calculate skewness from `Moments`
+  let skewMoments (m: Moments) =
+    let b = m.M2 / m.nobs
+    if b = 0.0 || m.nobs < 3.0 then nan
+    else (sqrt (m.nobs * (m.nobs - 1.0)) * (m.M3 / m.nobs)) / ((m.nobs - 2.0) * pown (sqrt b) 3)
+
+  /// Calculate kurtosis from `Moments`
+  let kurtMoments (m: Moments) =
+    let b = m.M2 / m.nobs
+    if b = 0.0 || m.nobs < 4.0 then nan
+    else
+      let k = (m.nobs * m.nobs - 1.0) * (m.M4 / m.nobs) / (b * b) - 3.0 * (pown (m.nobs - 1.0) 2)
+      k / ((m.nobs - 2.0) * (m.nobs - 3.0))
 
   /// Given a series, calculates expanding moments (using online `updateMoments`)
   /// The specified `proj` function is used to calculate the resulting value
@@ -458,7 +576,7 @@ type Stats =
   ///
   /// <category>Moving windows</category>
   static member inline movingVariance size (series:Series<'K, 'V>) : Series<'K, float> =
-    applyMovingSumsTransform 2 size varianceSums series
+    applyMovingMomentsTransform size varianceMoments series
 
   /// Returns a series that contains standard deviations over a moving window of the specified size.
   /// The first `size-1` elements of the returned series are always missing; if the
@@ -468,7 +586,7 @@ type Stats =
   ///
   /// <category>Moving windows</category>
   static member inline movingStdDev size (series:Series<'K, 'V>) : Series<'K, float> =
-    applyMovingSumsTransform 2 size (varianceSums >> sqrt) series
+    applyMovingMomentsTransform size (varianceMoments >> sqrt) series
 
   /// Returns a series that contains skewness over a moving window of the specified size.
   /// The first `size-1` elements of the returned series are always missing; if the
@@ -478,7 +596,7 @@ type Stats =
   ///
   /// <category>Moving windows</category>
   static member inline movingSkew size (series:Series<'K, 'V>) : Series<'K, float> =
-    applyMovingSumsTransform 3 size skewSums series
+    applyMovingMomentsTransform size skewMoments series
 
   /// Returns a series that contains kurtosis over a moving window of the specified size.
   /// The first `size-1` elements of the returned series are always missing; if the
@@ -488,7 +606,7 @@ type Stats =
   ///
   /// <category>Moving windows</category>
   static member inline movingKurt size (series:Series<'K, 'V>) : Series<'K, float> =
-    applyMovingSumsTransform 4 size kurtSums series
+    applyMovingMomentsTransform size kurtMoments series
 
   /// Returns a series that contains minimum over a moving window of the specified size.
   /// The first `size-1` elements are calculated using smaller windows spanning over `1 .. size-1`

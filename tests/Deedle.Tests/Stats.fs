@@ -818,3 +818,60 @@ let ``Stats.covFrame is symmetric`` () =
   let ab = m.GetColumn<float>("A").Get("B")
   let ba = m.GetColumn<float>("B").Get("A")
   ab |> should beWithin (ba +/- 1e-9)
+
+// ------------------------------------------------------------------------------------------------
+// Moving statistics must depend only on the values inside the window (issue #762)
+// ------------------------------------------------------------------------------------------------
+
+[<TestCase(1e8)>]
+[<TestCase(1e9)>]
+[<TestCase(1e16)>]
+[<TestCase(-1e200)>]
+[<TestCase(System.Double.PositiveInfinity)>]
+let ``Moving statistics are not affected by a large value that left the window`` (large: float) =
+  let s = Series.ofValues [ large; 1.0; 2.0; 3.0 ]
+  Stats.movingSum 3 s |> Series.lastValue |> should equal 6.0
+  Stats.movingMean 3 s |> Series.lastValue |> should equal 2.0
+  Stats.movingVariance 3 s |> Series.lastValue |> should (equalWithin 1e-12) 1.0
+  Stats.movingStdDev 3 s |> Series.lastValue |> should (equalWithin 1e-12) 1.0
+
+[<TestCase(1e5)>]
+[<TestCase(1e6)>]
+[<TestCase(1e9)>]
+let ``Moving skewness and kurtosis are invariant under a shift of the data`` (shift: float) =
+  let values = [ 0.0; 1.0; 2.0; 4.0; 8.0; 3.0; 5.0; 13.0; 2.0 ]
+  let original = Series.ofValues values
+  let shifted = Series.ofValues (values |> List.map ((+) shift))
+  for stat in [ Stats.movingSkew 4; Stats.movingKurt 4 ] do
+    for (expected, actual) in Seq.zip (stat original |> Series.values) (stat shifted |> Series.values) do
+      actual |> should (equalWithin 1e-9) expected
+
+[<Test>]
+let ``Moving statistics match statistics of each window for all window sizes`` () =
+  let rnd = System.Random(42)
+  let values = [| for i in 0 .. 39 -> if i % 7 = 3 || (i >= 20 && i < 25) then nan else rnd.NextDouble() * 10.0 |]
+  let series = Series.ofValues values
+  let pairs : list<(int -> Series<int, float> -> Series<int, float>) * (Series<int, float> -> float)> =
+    [ Stats.movingCount, (Stats.count >> float)
+      // unlike `Stats.sum`, the moving sum of an all-missing window is 0
+      Stats.movingSum, (fun w -> if Stats.count w = 0 then 0.0 else Stats.sum w)
+      Stats.movingMean, Stats.mean
+      Stats.movingVariance, Stats.variance
+      Stats.movingStdDev, Stats.stdDev
+      Stats.movingSkew, Stats.skew
+      Stats.movingKurt, Stats.kurt ]
+  for size in [ 1; 2; 3; 4; 5; 8; 13; 40; 41 ] do
+    for moving, whole in pairs do
+      let actual = moving size series
+      for i in 0 .. values.Length - 1 do
+        let expected =
+          if i < size - 1 then nan
+          else whole (Series.ofValues values.[i - size + 1 .. i])
+        match actual.TryGetAt(i) with
+        | OptionalValue.Present v -> v |> should (equalWithin 1e-6) expected
+        | OptionalValue.Missing -> System.Double.IsNaN expected |> should equal true
+
+[<Test>]
+let ``Moving variance of a constant window is zero`` () =
+  let s = Series.ofValues [ 0.1; 7.3; 0.1; 0.1; 0.1; 0.1 ]
+  Stats.movingVariance 3 s |> Series.lastValue |> should equal 0.0

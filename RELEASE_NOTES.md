@@ -20,6 +20,9 @@
 - **`Virtual` diagnostics**: `GetRowIndexKind`, `IsVirtualRowIndex`, `IsVirtualColumn`, `Describe`, `TryGetRowIndexSchemeId`, `TryGetLookupRange` (`Scan` / `Step` / `IndexList` / `ExactFixed` / `FullFixed`).
 
 
+### Bug fixes
+- Fixed `Stats.movingSum`, `movingMean`, `movingVariance`, `movingStdDev`, `movingSkew` and `movingKurt` returning inaccurate results after a large value left the window, or for data with a large offset. Each result now depends only on the values inside the window (still O(n)). Results may differ from earlier versions in the last digits. ([#762](https://github.com/fslaborg/Deedle/issues/762))
+
 ### Performance
 
 - **CSV**: per-row parsed-field cache; decode scoped to requested `LookupRange`.
