@@ -2,11 +2,33 @@
   "version": 1,
   "cursors": {
     "labelling_after": null,
-    "investigation_after": 753
+    "investigation_after": 762
   },
   "issues": [],
-  "fixes": [],
-  "checks": [],
+  "fixes": [
+    {
+      "issue": 762,
+      "pr": null,
+      "branch": "repo-assist/fix-issue-762-moving-stats",
+      "status": "open",
+      "updated_at": "2026-12-27",
+      "note": "Draft PR: block-merge moving sums/moments."
+    }
+  ],
+  "checks": [
+    {
+      "area": "dependencies",
+      "checked_at": "2026-12-27",
+      "result": "paket outdated: routine, mostly transitive updates; no PR.",
+      "follow_up": null
+    },
+    {
+      "area": "performance",
+      "checked_at": "2026-12-27",
+      "result": "Measured moving stats cost of #762 fix (about 1.4-1.8x); reported in PR.",
+      "follow_up": null
+    }
+  ],
   "completed_actions": [],
   "priorities": []
 }
